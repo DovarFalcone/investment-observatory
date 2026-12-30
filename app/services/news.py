@@ -3,10 +3,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
+from app.config import settings
 from app.db.models import NewsItem, NewsSecurityLink, Security
 from app.domain.news import news_group_key
+from app.domain.relevance import NewsSubject, is_relevant, news_subject
 from app.providers.registry import news_provider
 
 
@@ -17,8 +19,42 @@ class NewsGroup:
     source_count: int
 
 
+def same_company_listings(db: Session, security: Security) -> list[Security]:
+    """The security and its other listings (for example a foreign receipt), which share news."""
+    return list(
+        db.scalars(
+            select(Security)
+            .where(Security.name == security.name, Security.asset_type == security.asset_type)
+            .order_by(Security.id)
+        ).all()
+    )
+
+
+def subject_for(listings: list[Security]) -> NewsSubject:
+    return news_subject(
+        [listing.canonical_symbol for listing in listings],
+        listings[0].name,
+        settings.configured_news_aliases,
+        is_fund=listings[0].asset_type.lower() == "etf",
+    )
+
+
+def _link(db: Session, item: NewsItem, listings: list[Security]) -> int:
+    linked = set(
+        db.scalars(
+            select(NewsSecurityLink.security_id).where(NewsSecurityLink.news_id == item.id)
+        ).all()
+    )
+    missing = [listing for listing in listings if listing.id not in linked]
+    for listing in missing:
+        db.add(NewsSecurityLink(news_id=item.id, security_id=listing.id, relevance="named"))
+    return len(missing)
+
+
 def sync_news_for_security(db: Session, security: Security) -> int:
-    articles = news_provider().recent(security.canonical_symbol, security.name)
+    """Fetch recent headlines and link them to every listing of the same company."""
+    listings = same_company_listings(db, security)
+    articles = news_provider().recent(subject_for(listings))
     inserted = 0
     for article in articles:
         existing = db.scalar(select(NewsItem).where(NewsItem.canonical_url == article.url))
@@ -35,16 +71,50 @@ def sync_news_for_security(db: Session, security: Security) -> int:
             db.add(existing)
             db.flush()
             inserted += 1
-        linked = db.scalar(
-            select(NewsSecurityLink).where(
-                NewsSecurityLink.news_id == existing.id,
-                NewsSecurityLink.security_id == security.id,
-            )
-        )
-        if linked is None:
-            db.add(NewsSecurityLink(news_item=existing, security=security, relevance="symbol"))
+        _link(db, existing, listings)
     db.commit()
     return inserted
+
+
+@dataclass(frozen=True)
+class RelinkResult:
+    symbols: tuple[str, ...]
+    removed: int
+    added: int
+    kept: int
+
+
+def relink_stored_news(db: Session) -> list[RelinkResult]:
+    """Apply the current relevance rules to stored links. The caller commits or rolls back.
+
+    Only links change: headlines stay stored, and unlinked ones are no longer shown.
+    """
+    results: list[RelinkResult] = []
+    seen: set[int] = set()
+    for security in db.scalars(select(Security).order_by(Security.id)).all():
+        if security.id in seen:
+            continue
+        listings = same_company_listings(db, security)
+        seen.update(listing.id for listing in listings)
+        subject = subject_for(listings)
+        links = db.scalars(
+            select(NewsSecurityLink)
+            .options(joinedload(NewsSecurityLink.news_item))
+            .where(NewsSecurityLink.security_id.in_([listing.id for listing in listings]))
+        ).all()
+        relevant: dict[int, NewsItem] = {}
+        removed = 0
+        for link in links:
+            if is_relevant(link.news_item.title, subject):
+                relevant[link.news_id] = link.news_item
+            else:
+                db.delete(link)
+                removed += 1
+        db.flush()
+        added = sum(_link(db, item, listings) for item in relevant.values())
+        db.flush()
+        results.append(RelinkResult(subject.symbols, removed, added, len(links) - removed))
+    return results
 
 
 def recent_news(
@@ -62,6 +132,8 @@ def recent_news(
     )
     if security_id is not None:
         query = query.join(NewsItem.security_links).where(NewsSecurityLink.security_id == security_id)
+    else:
+        query = query.where(NewsItem.security_links.any())
     articles = list(db.scalars(query).unique().all())
     grouped: dict[str, list[NewsItem]] = {}
     for article in articles:

@@ -3,6 +3,8 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.domain.relevance import parse_aliases
+
 
 class Settings(BaseSettings):
     app_name: str = "Investment Observatory"
@@ -13,6 +15,7 @@ class Settings(BaseSettings):
     market_provider: str = "yahoo_chart"
     news_provider: str = "google_rss"
     news_feeds: str = ""
+    news_aliases: str = ""
     market_update_minutes: int = 60
     news_update_hours: int = 4
     http_timeout_seconds: float = 20.0
@@ -25,6 +28,10 @@ class Settings(BaseSettings):
         path = Path("data")
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    @property
+    def configured_news_aliases(self) -> dict[str, tuple[str, ...]]:
+        return parse_aliases(self.news_aliases)
 
     @property
     def configured_news_feeds(self) -> list[str]:

@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from datetime import datetime
 
+from app.domain.relevance import NewsSubject
 from app.domain.types import NewsArticle, PricePoint, SecurityCandidate
 
 
@@ -18,4 +19,4 @@ class NewsProvider(ABC):
     name: str
 
     @abstractmethod
-    def recent(self, symbol: str, name: str) -> list[NewsArticle]: ...
+    def recent(self, subject: NewsSubject) -> list[NewsArticle]: ...

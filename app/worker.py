@@ -9,7 +9,7 @@ from app.config import settings
 from app.db import session
 from app.db.models import Base, ListItem, PriceObservation, UserList
 from app.services.market import active_items, sync_security
-from app.services.news import sync_news_for_security
+from app.services.news import same_company_listings, sync_news_for_security
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +76,8 @@ def run_news_sync() -> None:
         for item in active_items(db):
             if item.security_id in seen:
                 continue
-            seen.add(item.security_id)
+            # Listings of one company are fetched together, so skip the others.
+            seen.update(listing.id for listing in same_company_listings(db, item.security))
             try:
                 inserted = sync_news_for_security(db, item.security)
                 logger.info("News sync symbol=%s inserted=%d", item.security.canonical_symbol, inserted)
